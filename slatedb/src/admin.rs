@@ -1972,7 +1972,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_admin_submit_compaction_cas_loser_with_older_id_fails() {
+    async fn test_admin_submit_compaction_cas_loser_with_older_id_gets_newer_id() {
         let raw_os: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = Path::from("/tmp/test_admin_submit_compaction_cas_loser_with_older_id");
         let compactions_store = Arc::new(CompactionsStore::new(&path, raw_os.clone()));
@@ -2014,18 +2014,16 @@ mod tests {
         let winner = task_new.await.unwrap().unwrap();
         assert_eq!(winner.status(), CompactionStatus::Submitted);
 
-        // The loser keeps its older id, so its retry fails instead of minting a new id.
+        // The loser's id is older than the stored job, so its retry takes a newer id.
         gated_old.put_opts_gate.release();
-        let loser_err = task_old.await.unwrap().unwrap_err();
-        assert_eq!(loser_err.kind(), ErrorKind::Invalid);
-        assert!(
-            loser_err.to_string().contains("clock"),
-            "unexpected error: {loser_err}"
-        );
+        let loser = task_old.await.unwrap().unwrap();
+        assert_eq!(loser.status(), CompactionStatus::Submitted);
+        assert!(loser.id().timestamp_ms() >= winner.id().timestamp_ms());
 
         let latest = compactions_store.read_latest_compactions().await.unwrap();
-        assert_eq!(latest.id, 2);
-        assert_eq!(latest.compactions.iter().count(), 1);
+        assert_eq!(latest.id, 3);
+        assert_eq!(latest.compactions.iter().count(), 2);
+        assert!(latest.compactions.get(&loser.id()).is_some());
         assert!(latest.compactions.get(&winner.id()).is_some());
     }
 

@@ -532,9 +532,6 @@ impl Compactor {
     ///   compaction already uses the generated id.
     /// - `SlateDBError::InvalidCompaction` if an L0 source follows a sorted run or the segment
     ///   already has an active drain compaction.
-    /// - `SlateDBError::InvalidClockTick` if the generated id's timestamp is older than the
-    ///   newest stored compaction's. This happens with clock skew, or when a concurrent submit
-    ///   with a newer id wins the write. The id is never regenerated; callers may retry.
     /// - `SlateDBError` if the compaction could not be persisted.
     pub(crate) async fn submit(
         spec: CompactionSpec,
@@ -545,21 +542,20 @@ impl Compactor {
         if !spec.has_valid_source_order() {
             return Err(Error::from(SlateDBError::InvalidCompaction));
         }
-        let compaction_id = rand.rng().gen_ulid(system_clock.as_ref());
-        let compaction = Compaction::new(compaction_id, spec);
         let mut stored_compactions =
             match StoredCompactions::try_load(compactions_store.clone()).await? {
                 Some(stored) => stored,
                 None => return Err(Error::from(SlateDBError::InvalidDBState)),
             };
 
+        let mut compaction =
+            Compaction::new(rand.rng().gen_ulid(system_clock.as_ref()), spec.clone());
         let mut write_attempted = false;
-        // Retries keep `compaction_id`, so a lost write is never submitted twice under two ids.
         loop {
             // Succeed if our retried write persisted; reject an ID collision.
-            if let Some(existing) = stored_compactions.compactions().get(&compaction_id) {
+            if let Some(existing) = stored_compactions.compactions().get(&compaction.id()) {
                 if write_attempted && existing.spec() == compaction.spec() {
-                    return Ok(compaction_id);
+                    return Ok(compaction.id());
                 }
                 return Err(Error::from(SlateDBError::InvalidDBState));
             }
@@ -567,17 +563,24 @@ impl Compactor {
             // Reject a drain compaction if another active drain targets the same segment.
             if compaction.spec().is_drain()
                 && dirty.value.iter_active().any(|c| {
-                    c.id() != compaction_id
-                        && c.spec().is_drain()
-                        && c.spec().segment() == compaction.spec().segment()
+                    c.spec().is_drain() && c.spec().segment() == compaction.spec().segment()
                 })
             {
                 return Err(Error::from(SlateDBError::InvalidCompaction));
             }
+            // The `.compactions` invariant rejects a new job with an older id than a stored job.
+            let floor_ms = dirty.value.max_id_timestamp_ms().unwrap_or(0);
+            if compaction.id().timestamp_ms() < floor_ms {
+                compaction = Compaction::new(
+                    rand.rng()
+                        .gen_ulid_at_least(system_clock.as_ref(), floor_ms),
+                    spec.clone(),
+                );
+            }
             dirty.value.insert(compaction.clone());
             write_attempted = true;
             match stored_compactions.update(dirty).await {
-                Ok(()) => return Ok(compaction_id),
+                Ok(()) => return Ok(compaction.id()),
                 Err(err) if err.is_sequenced_write_conflict() => {
                     stored_compactions.refresh().await?;
                 }
@@ -4618,11 +4621,17 @@ mod tests {
         assert_eq!(external.id(), start_id + 1);
 
         // A second external write leaves a live latest version above the future boundary,
-        // so the stale writer can make progress after refreshing.
-        external
-            .update(external.prepare_dirty().unwrap())
-            .await
-            .unwrap();
+        // so the stale writer can make progress after refreshing. It stores a job with a
+        // newer id than the submit clock can produce.
+        let external_job_id = Ulid::from_parts(
+            u64::try_from(system_clock.now().timestamp_millis()).unwrap() + 60_000,
+            0,
+        );
+        let mut dirty = external.prepare_dirty().unwrap();
+        dirty
+            .value
+            .insert(Compaction::new(external_job_id, spec.clone()));
+        external.update(dirty).await.unwrap();
         assert_eq!(external.id(), start_id + 2);
 
         // GC fences and removes the stale writer's next id, but preserves the live latest
@@ -4656,6 +4665,7 @@ mod tests {
         assert_eq!(compactions.id, start_id + 3);
         assert_eq!(stored.spec(), &spec);
         assert_eq!(stored.status(), CompactionStatus::Submitted);
+        assert!(compaction_id.timestamp_ms() >= external_job_id.timestamp_ms());
     }
 
     #[rstest]
